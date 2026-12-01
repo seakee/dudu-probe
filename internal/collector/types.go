@@ -97,13 +97,13 @@ type MetricPayload struct {
 }
 
 const (
-	// IPv6ObservationStateObserved 表示已完成 OCI VNIC 与本机网卡的 IPv6 交叉观测。
+	// IPv6ObservationStateObserved 表示已完成云实例网卡（OCI / GCP）与本机网卡的 IPv6 交叉观测。
 	IPv6ObservationStateObserved = "observed"
-	// IPv6ObservationStateUnavailable 表示本次 OCI IPv6 观测遇到瞬时异常（IMDS 或本机网卡读取失败）。
+	// IPv6ObservationStateUnavailable 表示本次云实例 IPv6 观测遇到瞬时异常（元数据服务或本机网卡读取失败）。
 	IPv6ObservationStateUnavailable = "unavailable"
 )
 
-// IPv6Observation 定义探针上报给服务端的 OCI IPv6 自动观测结果。
+// IPv6Observation 定义探针上报给服务端的云实例公网 IPv6 自动观测结果。
 type IPv6Observation struct {
 	State      string   `json:"state"`
 	ObservedAt int64    `json:"observed_at"`
@@ -145,5 +145,5 @@ func (o IPv6Observation) MarshalJSON() ([]byte, error) {
 type ReportRequest struct {
 	Host            *HostMeta        `json:"host,omitempty"`             // 附带主机静态元信息，便于服务端自愈同步
 	Metrics         *MetricPayload   `json:"metrics"`                    // 实时性能指标
-	IPv6Observation *IPv6Observation `json:"ipv6_observation,omitempty"` // 可选 OCI IPv6 自动观测结果
+	IPv6Observation *IPv6Observation `json:"ipv6_observation,omitempty"` // 可选云实例公网 IPv6 自动观测结果
 }

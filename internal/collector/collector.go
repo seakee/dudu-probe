@@ -168,7 +168,7 @@ func (c *Collector) CollectHostMeta(ctx context.Context, forceRefresh bool) *Hos
 	return &cp
 }
 
-// CollectIPv6Observation 采集当前主机的 OCI IPv6 观测状态（独立于 HostMeta 5 分钟缓存，按 60 秒周期采样）。
+// CollectIPv6Observation 采集当前主机的云实例（OCI / GCP）公网 IPv6 观测状态（独立于 HostMeta 5 分钟缓存，按 60 秒周期采样）。
 func (c *Collector) CollectIPv6Observation(ctx context.Context, forceRefresh bool) *IPv6Observation {
 	if c == nil || c.ipv6Observer == nil {
 		return nil
