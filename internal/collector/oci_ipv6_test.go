@@ -761,6 +761,7 @@ func TestOCIIPv6ObservationNonLinuxNonOCIAndDMI(t *testing.T) {
 	obsUnknown := newOCIIPv6Observer("/")
 	obsUnknown.goos = "linux"
 	obsUnknown.imdsURL = srv404.URL
+	obsUnknown.gcpIMDSURL = ""
 	obsUnknown.httpClient = newOCIIMDSClient(time.Second)
 	obsUnknown.dmiDetectFn = func() dmiPlatform { return dmiUnknown }
 	obsUnknown.now = func() time.Time { return now }
@@ -1209,6 +1210,7 @@ func TestOCIIPv6ObservationCallerExpiryVsIMDSTimeout(t *testing.T) {
 	obs := newOCIIPv6Observer("/")
 	obs.goos = "linux"
 	obs.imdsURL = srv.URL
+	obs.gcpIMDSURL = ""
 	obs.imdsTimeout = 80 * time.Millisecond
 	obs.httpClient = newOCIIMDSClient(time.Second)
 	obs.dmiDetectFn = func() dmiPlatform { return dmiUnknown }
@@ -1278,6 +1280,7 @@ func TestOCIIPv6ObservationCallerExpiryVsIMDSTimeout(t *testing.T) {
 	obsInternal := newOCIIPv6Observer("/")
 	obsInternal.goos = "linux"
 	obsInternal.imdsURL = srv.URL
+	obsInternal.gcpIMDSURL = ""
 	obsInternal.imdsTimeout = 50 * time.Millisecond
 	obsInternal.httpClient = newOCIIMDSClient(time.Second)
 	obsInternal.dmiDetectFn = func() dmiPlatform { return dmiUnknown }

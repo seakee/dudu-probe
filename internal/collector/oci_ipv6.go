@@ -56,7 +56,6 @@ var nonPublicIPv6Prefixes = [...]netip.Prefix{
 
 var nonOCIDMIMarkers = []string{
 	"amazon ec2",
-	"google compute engine",
 	"microsoft corporation",
 	"alibaba cloud",
 	"tencent cloud",
@@ -78,6 +77,7 @@ type dmiPlatform uint8
 const (
 	dmiUnknown dmiPlatform = iota
 	dmiOCI
+	dmiGCP
 	dmiNonOCI
 )
 
@@ -113,10 +113,11 @@ type procIfInet6Entry struct {
 	IfName  string
 }
 
-// ociIPv6Observer 负责执行 OCI IMDSv2 VNIC 查询与本机 Linux 网卡 IPv6 交叉验证。
+// ociIPv6Observer 负责执行云实例元数据（OCI IMDSv2 / GCP Metadata）网卡查询与本机 Linux 网卡 IPv6 交叉验证。
 type ociIPv6Observer struct {
 	hostRoot       string
 	imdsURL        string
+	gcpIMDSURL     string
 	imdsTimeout    time.Duration
 	sampleInterval time.Duration
 	httpClient     *http.Client
@@ -130,7 +131,7 @@ type ociIPv6Observer struct {
 	mu                  sync.Mutex
 	dmiChecked          bool
 	dmiStatus           dmiPlatform
-	confirmedOCI        bool
+	confirmedPlatform   dmiPlatform
 	unconfirmedFailures int
 	hasSampled          bool
 	lastSampleAt        time.Time
@@ -168,6 +169,7 @@ func newOCIIPv6Observer(hostRoot string) *ociIPv6Observer {
 	return &ociIPv6Observer{
 		hostRoot:       hostRoot,
 		imdsURL:        ociIMDSVNICsURL,
+		gcpIMDSURL:     gcpIMDSNICsURL,
 		imdsTimeout:    ociIMDSTimeout,
 		sampleInterval: ociIPv6SampleInterval,
 		httpClient:     newOCIIMDSClient(ociIMDSTimeout),
@@ -185,7 +187,7 @@ func (o *ociIPv6Observer) isLinux() bool {
 }
 
 func (o *ociIPv6Observer) currentIntervalLocked() time.Duration {
-	if o.confirmedOCI || o.dmiStatus == dmiOCI {
+	if o.confirmedPlatform == dmiOCI || o.confirmedPlatform == dmiGCP || o.dmiStatus == dmiOCI || o.dmiStatus == dmiGCP {
 		return o.sampleInterval
 	}
 	if o.unconfirmedFailures >= ociUnconfirmedMaxFast {
@@ -207,7 +209,7 @@ func (o *ociIPv6Observer) detectDMILocked() dmiPlatform {
 	return o.dmiStatus
 }
 
-// Observe 按 60 秒周期采样 OCI IPv6 状态，非 Linux 或明确非 OCI 环境安全跳过。
+// Observe 按 60 秒周期采样云实例（OCI / GCP）公网 IPv6 状态，非 Linux 或明确非支持平台安全跳过。
 func (o *ociIPv6Observer) Observe(ctx context.Context, forceRefresh bool) *IPv6Observation {
 	if o == nil || !o.isLinux() {
 		return nil
@@ -240,7 +242,7 @@ func (o *ociIPv6Observer) Observe(ctx context.Context, forceRefresh bool) *IPv6O
 		return cp
 	}
 	dmi := o.detectDMILocked()
-	if dmi == dmiNonOCI && !o.confirmedOCI {
+	if dmi == dmiNonOCI && o.confirmedPlatform == dmiUnknown {
 		o.lastSampleAt = sampleStart
 		o.nextSampleAt = sampleStart.Add(o.sampleInterval)
 		o.hasSampled = true
@@ -248,10 +250,10 @@ func (o *ociIPv6Observer) Observe(ctx context.Context, forceRefresh bool) *IPv6O
 		o.mu.Unlock()
 		return nil
 	}
-	if dmi == dmiOCI {
-		o.confirmedOCI = true
+	if o.confirmedPlatform == dmiUnknown && (dmi == dmiOCI || dmi == dmiGCP) {
+		o.confirmedPlatform = dmi
 	}
-	confirmedOCI := o.confirmedOCI
+	targetPlatform := o.confirmedPlatform
 	prevAddr := o.lastSelected
 	o.mu.Unlock()
 
@@ -262,7 +264,7 @@ func (o *ociIPv6Observer) Observe(ctx context.Context, forceRefresh bool) *IPv6O
 		return cp
 	}
 
-	obs, sampleConfirmedOCI, newSelected := o.sampleOnce(ctx, confirmedOCI, prevAddr)
+	obs, sampleConfirmedPlatform, newSelected := o.sampleOnce(ctx, targetPlatform, prevAddr)
 	if ctx.Err() != nil {
 		o.mu.Lock()
 		cp := cloneIPv6Observation(o.cached)
@@ -271,10 +273,10 @@ func (o *ociIPv6Observer) Observe(ctx context.Context, forceRefresh bool) *IPv6O
 	}
 
 	o.mu.Lock()
-	if sampleConfirmedOCI {
-		o.confirmedOCI = true
+	if sampleConfirmedPlatform == dmiOCI || sampleConfirmedPlatform == dmiGCP {
+		o.confirmedPlatform = sampleConfirmedPlatform
 		o.unconfirmedFailures = 0
-	} else if !o.confirmedOCI {
+	} else if o.confirmedPlatform == dmiUnknown {
 		o.unconfirmedFailures++
 	}
 	if newSelected.IsValid() {
@@ -299,32 +301,73 @@ func (o *ociIPv6Observer) Observe(ctx context.Context, forceRefresh bool) *IPv6O
 	return cp
 }
 
-func (o *ociIPv6Observer) sampleOnce(ctx context.Context, confirmedOCI bool, prevAddr netip.Addr) (*IPv6Observation, bool, netip.Addr) {
-	body, _, sourceIP, err := o.fetchVNICs(ctx)
+func (o *ociIPv6Observer) sampleOnce(ctx context.Context, targetPlatform dmiPlatform, prevAddr netip.Addr) (*IPv6Observation, dmiPlatform, netip.Addr) {
+	switch targetPlatform {
+	case dmiOCI:
+		return o.sampleOCI(ctx, ctx, true, prevAddr)
+	case dmiGCP:
+		return o.sampleGCP(ctx, ctx, true, prevAddr)
+	default:
+		timeout := o.imdsTimeout
+		if timeout <= 0 {
+			timeout = ociIMDSTimeout
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+
+		obs, confirmed, selected := o.sampleOCI(ctx, probeCtx, false, prevAddr)
+		if ctx.Err() != nil {
+			return nil, dmiUnknown, netip.Addr{}
+		}
+		if confirmed == dmiOCI {
+			return obs, confirmed, selected
+		}
+		if probeCtx.Err() != nil {
+			return nil, dmiUnknown, netip.Addr{}
+		}
+		if strings.TrimSpace(o.gcpIMDSURL) != "" {
+			return o.sampleGCP(ctx, probeCtx, false, prevAddr)
+		}
+		return nil, dmiUnknown, netip.Addr{}
+	}
+}
+
+func (o *ociIPv6Observer) sampleOCI(ctx, fetchCtx context.Context, confirmed bool, prevAddr netip.Addr) (*IPv6Observation, dmiPlatform, netip.Addr) {
+	body, _, sourceIP, err := o.fetchVNICs(fetchCtx)
 	if err != nil {
-		if !confirmedOCI {
-			return nil, false, netip.Addr{}
+		if !confirmed {
+			return nil, dmiUnknown, netip.Addr{}
 		}
 		return &IPv6Observation{
 			State:      IPv6ObservationStateUnavailable,
 			ObservedAt: o.now().Unix(),
-		}, false, netip.Addr{}
+		}, dmiUnknown, netip.Addr{}
 	}
 	if ctx.Err() != nil {
-		return nil, false, netip.Addr{}
+		return nil, dmiUnknown, netip.Addr{}
 	}
 
 	vnicMAC, assigned, err := parsePrimaryVNICObservation(body, sourceIP)
 	if err != nil {
-		if !confirmedOCI {
-			return nil, false, netip.Addr{}
+		if !confirmed {
+			return nil, dmiUnknown, netip.Addr{}
 		}
 		return &IPv6Observation{
 			State:      IPv6ObservationStateUnavailable,
 			ObservedAt: o.now().Unix(),
-		}, false, netip.Addr{}
+		}, dmiUnknown, netip.Addr{}
 	}
 
+	return o.finishCloudIPv6Sample(ctx, dmiOCI, vnicMAC, assigned, prevAddr)
+}
+
+func (o *ociIPv6Observer) finishCloudIPv6Sample(
+	ctx context.Context,
+	platform dmiPlatform,
+	nicMAC net.HardwareAddr,
+	assigned []netip.Addr,
+	prevAddr netip.Addr,
+) (*IPv6Observation, dmiPlatform, netip.Addr) {
 	observedAt := o.now().Unix()
 	assignedStrs := make([]string, len(assigned))
 	for i, addr := range assigned {
@@ -336,11 +379,11 @@ func (o *ociIPv6Observer) sampleOnce(ctx context.Context, confirmedOCI bool, pre
 			State:      IPv6ObservationStateObserved,
 			ObservedAt: observedAt,
 			Assigned:   assignedStrs,
-		}, true, netip.Addr{}
+		}, platform, netip.Addr{}
 	}
 
 	if ctx.Err() != nil {
-		return nil, false, netip.Addr{}
+		return nil, dmiUnknown, netip.Addr{}
 	}
 
 	ifaces, err := o.readInterfaces()
@@ -348,10 +391,10 @@ func (o *ociIPv6Observer) sampleOnce(ctx context.Context, confirmedOCI bool, pre
 		return &IPv6Observation{
 			State:      IPv6ObservationStateUnavailable,
 			ObservedAt: observedAt,
-		}, true, netip.Addr{}
+		}, platform, netip.Addr{}
 	}
 
-	selected, ok := selectUsableAssignedIPv6(vnicMAC, assigned, ifaces, prevAddr)
+	selected, ok := selectUsableAssignedIPv6(nicMAC, assigned, ifaces, prevAddr)
 	obs := &IPv6Observation{
 		State:      IPv6ObservationStateObserved,
 		ObservedAt: observedAt,
@@ -360,7 +403,7 @@ func (o *ociIPv6Observer) sampleOnce(ctx context.Context, confirmedOCI bool, pre
 	if ok {
 		obs.Address = selected.String()
 	}
-	return obs, true, selected
+	return obs, platform, selected
 }
 
 func (o *ociIPv6Observer) fetchVNICs(ctx context.Context) ([]byte, int, netip.Addr, error) {
@@ -405,15 +448,15 @@ func (o *ociIPv6Observer) fetchVNICs(ctx context.Context) ([]byte, int, netip.Ad
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		return nil, resp.StatusCode, netip.Addr{}, fmt.Errorf("OCI IMDS 返回非 200 状态码: %d", resp.StatusCode)
+	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, ociIMDSMaxBodyBytes+1))
 	if readErr != nil {
 		return nil, resp.StatusCode, netip.Addr{}, readErr
 	}
 	if len(body) > ociIMDSMaxBodyBytes {
 		return nil, resp.StatusCode, netip.Addr{}, fmt.Errorf("OCI IMDS 响应体超过限制 (%d bytes)", ociIMDSMaxBodyBytes)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, resp.StatusCode, netip.Addr{}, fmt.Errorf("OCI IMDS 返回非 200 状态码: %d", resp.StatusCode)
 	}
 
 	localAddrMu.Lock()
@@ -915,10 +958,15 @@ func detectLinuxDMI(hostRoot string) dmiPlatform {
 		return dmiOCI
 	}
 
+	productName := readField("product_name")
+	if strings.Contains(strings.ToLower(productName), strings.ToLower(gcpDMIProductName)) {
+		return dmiGCP
+	}
+
 	combined := strings.ToLower(strings.Join([]string{
 		assetTag,
 		readField("sys_vendor"),
-		readField("product_name"),
+		productName,
 		readField("bios_vendor"),
 	}, "\n"))
 	for _, marker := range nonOCIDMIMarkers {
