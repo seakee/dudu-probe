@@ -25,6 +25,12 @@ LAUNCHD_PLIST="/Library/LaunchDaemons/com.seakee.dudu-probe.plist"
 LAUNCHD_LOG="/var/log/dudu-probe.log"
 LAUNCHD_ERR="/var/log/dudu-probe.err"
 QPKG_CONF="/etc/config/qpkg.conf"
+QPKG_GETCFG="/sbin/getcfg"
+QPKG_SETCFG="/sbin/setcfg"
+QPKG_RMCFG="/sbin/rmcfg"
+QPKG_BIN="/sbin/qpkg"
+QPKG_CLI="/sbin/qpkg_cli"
+QPKG_SUP_PID_FILE="/var/run/dudu-probe-supervisor.pid"
 QPKG_DIR=""
 TMP_DIR=""
 TMP_BIN_STAGE=""
@@ -120,7 +126,7 @@ detect_platform() {
   esac
 }
 is_qnap_qts() {
-  [[ "$(uname -s)" == "Linux" && -f "$QPKG_CONF" && -x /sbin/getcfg && -x /sbin/setcfg ]]
+  [[ "$(uname -s)" == "Linux" && -f "$QPKG_CONF" && -x "$QPKG_GETCFG" && -x "$QPKG_SETCFG" ]]
 }
 
 resolve_qpkg_dir() {
@@ -129,14 +135,14 @@ resolve_qpkg_dir() {
     return
   fi
   local existing
-  existing="$(/sbin/getcfg dudu-probe Install_Path -f "$QPKG_CONF" 2>/dev/null || true)"
+  existing="$("$QPKG_GETCFG" dudu-probe Install_Path -f "$QPKG_CONF" 2>/dev/null || true)"
   if [[ -n "$existing" ]]; then
     QPKG_DIR="$existing"
     printf "%s" "$QPKG_DIR"
     return
   fi
   local pub
-  pub="$(/sbin/getcfg Public path -f /etc/config/smb.conf 2>/dev/null || true)"
+  pub="$("$QPKG_GETCFG" Public path -f /etc/config/smb.conf 2>/dev/null || true)"
   if [[ -n "$pub" && -d "${pub%/Public}/.qpkg" ]]; then
     QPKG_DIR="${pub%/Public}/.qpkg/dudu-probe"
     printf "%s" "$QPKG_DIR"
@@ -188,8 +194,11 @@ uninstall_probe() {
   elif is_qnap_qts; then
     local qdir
     qdir="$(resolve_qpkg_dir)"
-    if [[ -x /sbin/rmcfg ]]; then
-      /sbin/rmcfg dudu-probe -f "$QPKG_CONF" >/dev/null 2>&1 || true
+    if [[ -x "$QPKG_RMCFG" ]]; then
+      "$QPKG_RMCFG" dudu-probe -f "$QPKG_CONF" >/dev/null 2>&1 || true
+    fi
+    if [[ -x "$QPKG_BIN" ]]; then
+      "$QPKG_BIN" --set-rc-seq >/dev/null 2>&1 || true
     fi
     rm -rf "$qdir"
   fi
@@ -231,6 +240,7 @@ download_binary() {
       err "无法获取最新版本号，请使用 --version 指定版本（如 v1.0.0）"
     fi
   fi
+  VERSION="$tag"
 
   local ver_num="${tag#v}"
   local tarball="${BINARY_NAME}_${ver_num}_${OS}_${ARCH}.tar.gz"
@@ -477,18 +487,20 @@ EOF
     fi
     ok "OpenWrt procd 服务已启动并设为开机自启"
   elif is_qnap_qts; then
-    local qdir qsh
+    local qdir qsh qdate qbuild qrc
     qdir="$(resolve_qpkg_dir)"
     qsh="${qdir}/dudu-probe.sh"
     mkdir -p "$qdir"
     cat >"$qsh" <<EOF
 #!/bin/sh
+QPKG_CONF="${QPKG_CONF}"
+QPKG_GETCFG="${QPKG_GETCFG}"
 QPKG_NAME="dudu-probe"
 QPKG_DIR="${qdir}"
 BIN="\${QPKG_DIR}/${BINARY_NAME}"
 CFG="\${QPKG_DIR}/config.json"
 LOG="\${QPKG_DIR}/dudu-probe.log"
-SUP_PID_FILE="/var/run/dudu-probe-supervisor.pid"
+SUP_PID_FILE="${QPKG_SUP_PID_FILE}"
 
 ensure_links() {
   mkdir -p "$(dirname "$INSTALL_BIN")" "${CONFIG_DIR}"
@@ -498,9 +510,10 @@ ensure_links() {
 }
 
 stop_all() {
+  sup_pid=""
   if [ -f "\$SUP_PID_FILE" ]; then
     sup_pid="\$(cat "\$SUP_PID_FILE" 2>/dev/null || true)"
-    if [ -n "\$sup_pid" ]; then
+    if [ -n "\$sup_pid" ] && kill -0 "\$sup_pid" >/dev/null 2>&1; then
       kill "\$sup_pid" >/dev/null 2>&1 || true
     fi
     rm -f "\$SUP_PID_FILE"
@@ -509,23 +522,51 @@ stop_all() {
     kill "\$p" >/dev/null 2>&1 || true
   done
   sleep 1
+  if [ -n "\$sup_pid" ] && kill -0 "\$sup_pid" >/dev/null 2>&1; then
+    kill -9 "\$sup_pid" >/dev/null 2>&1 || true
+  fi
   for p in \$(pidof ${BINARY_NAME} 2>/dev/null || true); do
     kill -9 "\$p" >/dev/null 2>&1 || true
   done
 }
 
 start_all() {
+  if [ -x "\$QPKG_GETCFG" ] && [ -f "\$QPKG_CONF" ]; then
+    enabled="\$("\$QPKG_GETCFG" "\$QPKG_NAME" Enable -u -d FALSE -f "\$QPKG_CONF" 2>/dev/null || echo FALSE)"
+    if [ "\$enabled" != "TRUE" ]; then
+      echo "\$QPKG_NAME is disabled."
+      exit 1
+    fi
+  fi
   ensure_links
   if [ -n "\$(pidof ${BINARY_NAME} 2>/dev/null || true)" ]; then
     return 0
   fi
   (
-    while true; do
+    STOP_REQ=0
+    CHILD_PID=""
+    on_term() {
+      STOP_REQ=1
+      if [ -n "\$CHILD_PID" ]; then
+        kill "\$CHILD_PID" >/dev/null 2>&1 || true
+      fi
+    }
+    trap on_term TERM INT HUP
+    while [ "\$STOP_REQ" -eq 0 ]; do
       if [ -f "\$LOG" ] && [ "\$(wc -c <"\$LOG" 2>/dev/null || echo 0)" -gt 5242880 ]; then
         mv -f "\$LOG" "\${LOG}.1"
       fi
-      "\$BIN" -config "\$CFG" >>"\$LOG" 2>&1
-      sleep 5
+      "\$BIN" -config "\$CFG" >>"\$LOG" 2>&1 &
+      CHILD_PID=\$!
+      wait "\$CHILD_PID" >/dev/null 2>&1 || true
+      CHILD_PID=""
+      if [ "\$STOP_REQ" -ne 0 ]; then
+        break
+      fi
+      sleep 5 &
+      CHILD_PID=\$!
+      wait "\$CHILD_PID" >/dev/null 2>&1 || true
+      CHILD_PID=""
     done
   ) </dev/null >/dev/null 2>&1 &
   echo \$! >"\$SUP_PID_FILE"
@@ -559,14 +600,34 @@ case "\${1:-}" in
 esac
 EOF
     chmod 0755 "$qsh"
-    /sbin/setcfg dudu-probe Name dudu-probe -f "$QPKG_CONF"
-    /sbin/setcfg dudu-probe Display_Name "Dudu Probe Agent" -f "$QPKG_CONF"
-    /sbin/setcfg dudu-probe Version "${VERSION}" -f "$QPKG_CONF"
-    /sbin/setcfg dudu-probe Enable TRUE -f "$QPKG_CONF"
-    /sbin/setcfg dudu-probe Status complete -f "$QPKG_CONF"
-    /sbin/setcfg dudu-probe Install_Path "$qdir" -f "$QPKG_CONF"
-    /sbin/setcfg dudu-probe Shell "$qsh" -f "$QPKG_CONF"
-    /sbin/setcfg dudu-probe Author "seakee" -f "$QPKG_CONF"
+    qdate="$("$QPKG_GETCFG" dudu-probe Date -d "" -f "$QPKG_CONF" 2>/dev/null || true)"
+    if [[ -z "$qdate" || "$qdate" == "null" ]]; then
+      qdate="$(date +%Y-%m-%d)"
+    fi
+    qbuild="$(date +%Y%m%d)"
+    qrc="$("$QPKG_GETCFG" dudu-probe RC_Number -d "" -f "$QPKG_CONF" 2>/dev/null || true)"
+    if [[ -z "$qrc" || "$qrc" == "null" ]]; then
+      qrc="199"
+    fi
+    "$QPKG_SETCFG" dudu-probe Name dudu-probe -f "$QPKG_CONF"
+    "$QPKG_SETCFG" dudu-probe Display_Name "Dudu Probe Agent" -f "$QPKG_CONF"
+    "$QPKG_SETCFG" dudu-probe Class null -f "$QPKG_CONF"
+    "$QPKG_SETCFG" dudu-probe Status complete -f "$QPKG_CONF"
+    "$QPKG_SETCFG" dudu-probe Build "$qbuild" -f "$QPKG_CONF"
+    "$QPKG_SETCFG" dudu-probe Version "${VERSION}" -f "$QPKG_CONF"
+    "$QPKG_SETCFG" dudu-probe Author "seakee" -f "$QPKG_CONF"
+    "$QPKG_SETCFG" dudu-probe QPKG_File "dudu-probe.qpkg" -f "$QPKG_CONF"
+    "$QPKG_SETCFG" dudu-probe Date "$qdate" -f "$QPKG_CONF"
+    "$QPKG_SETCFG" dudu-probe Shell "$qsh" -f "$QPKG_CONF"
+    "$QPKG_SETCFG" dudu-probe Install_Path "$qdir" -f "$QPKG_CONF"
+    "$QPKG_SETCFG" dudu-probe RC_Number "$qrc" -f "$QPKG_CONF"
+    "$QPKG_SETCFG" dudu-probe Enable TRUE -f "$QPKG_CONF"
+    if [[ -x "$QPKG_BIN" ]]; then
+      "$QPKG_BIN" --set-rc-seq >/dev/null 2>&1 || true
+    fi
+    if [[ -x "$QPKG_CLI" ]]; then
+      "$QPKG_CLI" --check_official 0 >/dev/null 2>&1 || true
+    fi
     "$qsh" restart
     ok "QNAP QTS 常驻服务已启动并设为开机自启 (${qsh})"
   else

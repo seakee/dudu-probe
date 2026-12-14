@@ -267,3 +267,267 @@ if grep -q "systemctl stop dudu-probe" "${SYSTEMD_LOG}"; then
 fi
 grep -q "^systemd-run --quiet systemctl restart dudu-probe$" "${SYSTEMD_LOG}"
 test -x "${SYSTEMD_TEST_ROOT}/usr/local/bin/dudu-probe"
+
+# Verify QNAP QTS install/upgrade writes complete QPKG metadata, invokes rc/check hooks, and guards start/stop cleanly
+QTS_TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "${TEST_ROOT}" "${MIRROR_TEST_ROOT}" "${SYSTEMD_TEST_ROOT}" "${QTS_TEST_ROOT}"' EXIT
+mkdir -p \
+  "${QTS_TEST_ROOT}/bin" \
+  "${QTS_TEST_ROOT}/sbin" \
+  "${QTS_TEST_ROOT}/etc/config" \
+  "${QTS_TEST_ROOT}/etc/dudu-probe" \
+  "${QTS_TEST_ROOT}/usr/local/bin" \
+  "${QTS_TEST_ROOT}/var/run" \
+  "${QTS_TEST_ROOT}/qpkg/dudu-probe" \
+  "${QTS_TEST_ROOT}/tmp"
+
+cp "${MIRROR_TEST_ROOT}/bin/uname" "${MIRROR_TEST_ROOT}/bin/id" "${FAKE_BIN}/tr" "${FAKE_BIN}/install" "${QTS_TEST_ROOT}/bin/"
+
+# Fake pidof that inspects our fake dudu-probe child pid file if present
+QTS_PROBE_PID_FILE="${QTS_TEST_ROOT}/var/run/fake-probe.pid"
+cat >"${QTS_TEST_ROOT}/bin/pidof" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "dudu-probe" && -f "${QTS_PROBE_PID_FILE}" ]]; then
+  pid="\$(cat "${QTS_PROBE_PID_FILE}" 2>/dev/null || true)"
+  if [[ -n "\$pid" ]] && kill -0 "\$pid" 2>/dev/null; then
+    echo "\$pid"
+    exit 0
+  fi
+fi
+exit 1
+EOF
+
+# Replace archive binary with a long-running fake dudu-probe for QTS start/stop test
+QTS_ARCHIVE_SRC="${QTS_TEST_ROOT}/archive-src/dudu-probe_1.0.0_linux_amd64"
+QTS_ARCHIVE_FILE="${QTS_TEST_ROOT}/dudu-probe_1.0.0_linux_amd64.tar.gz"
+mkdir -p "${QTS_ARCHIVE_SRC}"
+cat >"${QTS_ARCHIVE_SRC}/dudu-probe" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "-version" ]]; then
+  echo "dudu-probe v1.0.0"
+  exit 0
+fi
+echo "\$\$" >"${QTS_PROBE_PID_FILE}"
+trap 'rm -f "${QTS_PROBE_PID_FILE}"; exit 0' TERM INT
+while true; do sleep 1; done
+EOF
+chmod 0755 "${QTS_ARCHIVE_SRC}/dudu-probe"
+tar -C "${QTS_TEST_ROOT}/archive-src" -czf "${QTS_ARCHIVE_FILE}" "dudu-probe_1.0.0_linux_amd64"
+
+cat >"${QTS_TEST_ROOT}/bin/curl" <<EOF
+#!/usr/bin/env bash
+out=""
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cp "${QTS_ARCHIVE_FILE}" "\$out"
+EOF
+
+QTS_CONF="${QTS_TEST_ROOT}/etc/config/qpkg.conf"
+QTS_HOOK_LOG="${QTS_TEST_ROOT}/qts-hooks.log"
+cat >"${QTS_CONF}" <<EOF
+[dudu-probe]
+Name = dudu-probe
+Install_Path = ${QTS_TEST_ROOT}/qpkg/dudu-probe
+Date = 2026-11-27
+RC_Number = 188
+Enable = FALSE
+Incomplete_Conf = 1
+EOF
+
+cat >"${QTS_TEST_ROOT}/sbin/getcfg" <<'EOF'
+#!/usr/bin/env bash
+section="$1"
+field="$2"
+shift 2
+default_val=""
+file=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -d) default_val="$2"; shift 2 ;;
+    -f) file="$2"; shift 2 ;;
+    -u) shift ;;
+    *) shift ;;
+  esac
+done
+if [[ ! -f "$file" ]]; then
+  echo "$default_val"
+  exit 0
+fi
+val="$(awk -v sec="[$section]" -v key="$field" '
+  $0 == sec { in_sec = 1; next }
+  /^\[/ { in_sec = 0 }
+  in_sec {
+    sub(/^[ \t]+/, "")
+    if (index($0, key " =") == 1 || index($0, key "=") == 1) {
+      sub(/^[^=]+=[ \t]*/, "")
+      print
+      found = 1
+      exit
+    }
+  }
+' "$file")"
+if [[ -n "$val" ]]; then
+  echo "$val"
+else
+  echo "$default_val"
+fi
+EOF
+
+cat >"${QTS_TEST_ROOT}/sbin/setcfg" <<'EOF'
+#!/usr/bin/env bash
+section="$1"
+field="$2"
+value="$3"
+shift 3
+file=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -f) file="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+touch "$file"
+tmp="${file}.tmp.$$"
+awk -v sec="[$section]" -v key="$field" -v val="$value" '
+  BEGIN { in_sec = 0; seen_sec = 0; updated = 0 }
+  $0 == sec {
+    in_sec = 1; seen_sec = 1; print; next
+  }
+  /^\[/ {
+    if (in_sec && !updated) {
+      print key " = " val
+      updated = 1
+    }
+    in_sec = 0
+    print
+    next
+  }
+  in_sec && ($0 ~ "^[ \t]*" key "[ \t]*=") {
+    if (!updated) {
+      print key " = " val
+      updated = 1
+    }
+    next
+  }
+  { print }
+  END {
+    if (!seen_sec) {
+      print ""
+      print sec
+      print key " = " val
+    } else if (in_sec && !updated) {
+      print key " = " val
+    }
+  }
+' "$file" >"$tmp"
+mv -f "$tmp" "$file"
+EOF
+
+cat >"${QTS_TEST_ROOT}/sbin/rmcfg" <<'EOF'
+#!/usr/bin/env bash
+section="$1"
+shift
+file=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -f) file="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+tmp="${file}.tmp.$$"
+awk -v sec="[$section]" '
+  $0 == sec { skip = 1; next }
+  /^\[/ { skip = 0 }
+  !skip { print }
+' "$file" >"$tmp"
+mv -f "$tmp" "$file"
+EOF
+
+# Mimic real QTS /sbin/qpkg --set-rc-seq returning non-zero count (e.g., 35)
+cat >"${QTS_TEST_ROOT}/sbin/qpkg" <<EOF
+#!/usr/bin/env bash
+echo "qpkg \$*" >>"${QTS_HOOK_LOG}"
+exit 35
+EOF
+
+cat >"${QTS_TEST_ROOT}/sbin/qpkg_cli" <<EOF
+#!/usr/bin/env bash
+echo "qpkg_cli \$*" >>"${QTS_HOOK_LOG}"
+exit 0
+EOF
+
+chmod 0755 \
+  "${QTS_TEST_ROOT}/bin/pidof" \
+  "${QTS_TEST_ROOT}/bin/curl" \
+  "${QTS_TEST_ROOT}/sbin/getcfg" \
+  "${QTS_TEST_ROOT}/sbin/setcfg" \
+  "${QTS_TEST_ROOT}/sbin/rmcfg" \
+  "${QTS_TEST_ROOT}/sbin/qpkg" \
+  "${QTS_TEST_ROOT}/sbin/qpkg_cli"
+
+cat >"${QTS_TEST_ROOT}/qpkg/dudu-probe/config.json" <<'EOF'
+{"server_url":"http://127.0.0.1:8000","node_key":"k","secret":"s"}
+EOF
+
+QTS_INSTALL="${QTS_TEST_ROOT}/install-qts.sh"
+sed \
+  -e "s|/run/systemd/system|${QTS_TEST_ROOT}/no-systemd|g" \
+  -e "s|/etc/rc.common|${QTS_TEST_ROOT}/no-openwrt|g" \
+  -e "s|^INSTALL_BIN=.*|INSTALL_BIN=\"${QTS_TEST_ROOT}/usr/local/bin/dudu-probe\"|" \
+  -e "s|^CONFIG_DIR=.*|CONFIG_DIR=\"${QTS_TEST_ROOT}/etc/dudu-probe\"|" \
+  -e "s|^QPKG_CONF=.*|QPKG_CONF=\"${QTS_CONF}\"|" \
+  -e "s|^QPKG_GETCFG=.*|QPKG_GETCFG=\"${QTS_TEST_ROOT}/sbin/getcfg\"|" \
+  -e "s|^QPKG_SETCFG=.*|QPKG_SETCFG=\"${QTS_TEST_ROOT}/sbin/setcfg\"|" \
+  -e "s|^QPKG_RMCFG=.*|QPKG_RMCFG=\"${QTS_TEST_ROOT}/sbin/rmcfg\"|" \
+  -e "s|^QPKG_BIN=.*|QPKG_BIN=\"${QTS_TEST_ROOT}/sbin/qpkg\"|" \
+  -e "s|^QPKG_CLI=.*|QPKG_CLI=\"${QTS_TEST_ROOT}/sbin/qpkg_cli\"|" \
+  -e "s|^QPKG_SUP_PID_FILE=.*|QPKG_SUP_PID_FILE=\"${QTS_TEST_ROOT}/var/run/dudu-probe-supervisor.pid\"|" \
+  -e 's|\${EUID:-\$(id -u)}|\$(id -u)|' \
+  "${INSTALL_SH}" >"${QTS_INSTALL}"
+chmod 0755 "${QTS_INSTALL}"
+
+PATH="${QTS_TEST_ROOT}/bin:${PATH}" TMPDIR="${QTS_TEST_ROOT}/tmp" \
+  bash "${QTS_INSTALL}" upgrade --version "v1.0.0"
+
+grep -q '^QPKG_File = dudu-probe\.qpkg$' "${QTS_CONF}"
+grep -q '^Class = null$' "${QTS_CONF}"
+grep -q '^Date = 2026-11-27$' "${QTS_CONF}"
+grep -q '^RC_Number = 188$' "${QTS_CONF}"
+grep -q '^Build = [0-9]\{8\}$' "${QTS_CONF}"
+grep -q '^Enable = TRUE$' "${QTS_CONF}"
+grep -q '^qpkg --set-rc-seq$' "${QTS_HOOK_LOG}"
+grep -q '^qpkg_cli --check_official 0$' "${QTS_HOOK_LOG}"
+
+sleep 1
+PATH="${QTS_TEST_ROOT}/bin:${PATH}" "${QTS_TEST_ROOT}/qpkg/dudu-probe/dudu-probe.sh" status | grep -q "dudu-probe is running"
+SUP_PID="$(cat "${QTS_TEST_ROOT}/var/run/dudu-probe-supervisor.pid")"
+kill -0 "${SUP_PID}"
+
+PATH="${QTS_TEST_ROOT}/bin:${PATH}" "${QTS_TEST_ROOT}/qpkg/dudu-probe/dudu-probe.sh" stop
+if kill -0 "${SUP_PID}" 2>/dev/null; then
+  echo "expected QTS supervisor to exit cleanly on stop" >&2
+  exit 1
+fi
+if PATH="${QTS_TEST_ROOT}/bin:${PATH}" "${QTS_TEST_ROOT}/qpkg/dudu-probe/dudu-probe.sh" status >/dev/null 2>&1; then
+  echo "expected dudu-probe to remain stopped after stop" >&2
+  exit 1
+fi
+
+"${QTS_TEST_ROOT}/sbin/setcfg" dudu-probe Enable FALSE -f "${QTS_CONF}"
+if PATH="${QTS_TEST_ROOT}/bin:${PATH}" "${QTS_TEST_ROOT}/qpkg/dudu-probe/dudu-probe.sh" start >/dev/null 2>&1; then
+  echo "expected dudu-probe.sh start to refuse launch when Enable=FALSE" >&2
+  exit 1
+fi
+
+PATH="${QTS_TEST_ROOT}/bin:${PATH}" TMPDIR="${QTS_TEST_ROOT}/tmp" \
+  bash "${QTS_INSTALL}" uninstall
+test ! -d "${QTS_TEST_ROOT}/qpkg/dudu-probe"
+if grep -q '^\[dudu-probe\]$' "${QTS_CONF}"; then
+  echo "expected uninstall to remove [dudu-probe] section from qpkg.conf" >&2
+  exit 1
+fi
+test "$(grep -c '^qpkg --set-rc-seq$' "${QTS_HOOK_LOG}")" -eq 2
